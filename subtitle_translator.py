@@ -1,8 +1,8 @@
 """
 Subtitr tarjimon (real vaqt, lokal AI)
 Ekranning belgilangan joyidagi subtitrni o'qiydi (OCR), lokal NLLB-200
-(CTranslate2) modeli orqali tarjima qiladi va tarjimani belgilangan
-joyning ustida ko'rsatadi.
+(CTranslate2) modeli orqali tarjima qiladi va tarjimani sozlanadigan
+to'rtburchak (ko'chiriladigan va o'lchami o'zgaradigan) ichida ko'rsatadi.
 """
 import sys
 import os
@@ -52,11 +52,17 @@ CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.js
 MODEL_REPO = "Tushe/nllb-200-600M-ct2-int8"
 TOKENIZER_REPO = "facebook/nllb-200-distilled-600M"
 
+BOX_MIN_W = 140      # tarjima shaklining minimal eni
+BOX_MIN_H = 44       # tarjima shaklining minimal bo'yi
+BOX_PAD = 8          # shakl ichidagi chekka
+FONT_MIN = 8         # matn sig'masa shrift shu o'lchamgacha kichrayadi
+
 DEFAULTS = {
     "src": "English", "dst": "O'zbek",
     "fg": "#ffffff", "bg": "#000000",
     "transparent": False, "size": 22,
     "mode": "Och rangli matn (oq / sariq)",
+    "box": None,     # [x, y, eni, bo'yi] - tarjima shaklining saqlangan holati
 }
 
 # Subtitrda shovqin sifatida chiqadigan ortiqcha belgilar
@@ -118,6 +124,21 @@ def resource_path(rel_path: str) -> str:
     """PyInstaller (.exe) va oddiy Python rejimida fayl yo'lini to'g'ri topadi."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, rel_path)
+
+
+def exclude_from_capture(win):
+    """
+    Tarjima oynasini ekran tasvirini olishdan (OCR'dan) yashiradi, shunda
+    shakl subtitr ustiga tushib qolsa ham dastur o'z tarjimasini o'qib olmaydi.
+    Windows 10 (2004+) da ishlaydi; boshqa hollarda e'tiborsiz qoldiriladi.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)  # WDA_EXCLUDEFROMCAPTURE
+    except Exception:
+        pass
 
 
 class LocalNLLBTranslator:
@@ -277,6 +298,17 @@ class App:
         self.dst = self.cfg["dst"]
         self.mode = MODES.get(self.cfg["mode"], "light")
 
+        # Tarjima shakli: None bo'lsa - standart (subtitr joyining tepasi)
+        self.box = None
+        b = self.cfg.get("box")
+        if isinstance(b, (list, tuple)) and len(b) == 4:
+            try:
+                self.box = [int(v) for v in b]
+            except Exception:
+                self.box = None
+        self.editor = None
+        self.last_text = ""
+
         self.root = tk.Tk()
         self.root.title("Subtitr tarjimon (Lokal)")
         ico_path = resource_path("icon.ico")
@@ -373,10 +405,15 @@ class App:
         cb.grid(row=6, column=0, columnspan=2, sticky="we")
         cb.bind("<<ComboboxSelected>>", lambda e: setattr(self, "mode", MODES[self.mode_var.get()]))
 
-        ttk.Button(f, text="Hududni qayta belgilash", command=self.reselect).grid(
-            row=7, column=0, columnspan=2, sticky="we", pady=(12, 3))
+        self.box_btn = ttk.Button(f, text="Tarjima joyini sozlash", command=self.toggle_edit)
+        self.box_btn.grid(row=7, column=0, columnspan=2, sticky="we", pady=(12, 3))
+        ttk.Button(f, text="Tarjima joyini standartga qaytarish", command=self.reset_box).grid(
+            row=8, column=0, columnspan=2, sticky="we", pady=(0, 3))
+
+        ttk.Button(f, text="Subtitr hududini qayta belgilash", command=self.reselect).grid(
+            row=9, column=0, columnspan=2, sticky="we", pady=(8, 3))
         ttk.Button(f, text="Orqaga (tillar)", command=self.back).grid(
-            row=8, column=0, columnspan=2, sticky="we")
+            row=10, column=0, columnspan=2, sticky="we")
 
     # ---------- Harakatlar ----------
     def swap(self):
@@ -422,12 +459,14 @@ class App:
         self.root.deiconify()
 
     def reselect(self):
+        self.stop_edit()
         if self.overlay:
             self.overlay.withdraw()
         self.root.withdraw()
         self.root.after(50, lambda: self.select_region(self.after_select))
 
     def back(self):
+        self.stop_edit()
         self.stop_worker()
         if self.overlay:
             self.overlay.withdraw()
@@ -485,6 +524,185 @@ class App:
         sel.update_idletasks()
         sel.focus_force()
 
+    # ---------- Tarjima shakli (box) ----------
+    def default_box(self):
+        """Standart joy: subtitr hududining tepasi (joy bo'lmasa - pastida)."""
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        l, t, r, b = self.region
+        w = max(r - l, 300)
+        try:
+            size = int(self.size_var.get())
+        except (tk.TclError, ValueError):
+            size = 22
+        h = max(size * 3 + 20, 80)
+        x = l - (w - (r - l)) // 2
+        y = t - h - 6
+        if y < 0:
+            y = b + 6
+        return [x, y, w, h]
+
+    def current_box(self):
+        """Joriy shakl (x, y, w, h) - har doim ekran ichida bo'lishi kafolatlanadi."""
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if self.box:
+            x, y, w, h = self.box
+        elif self.region:
+            x, y, w, h = self.default_box()
+        else:
+            return None
+        w = max(BOX_MIN_W, min(w, sw))
+        h = max(BOX_MIN_H, min(h, sh))
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        return x, y, w, h
+
+    def reset_box(self):
+        self.stop_edit()
+        self.box = None
+        self.place_overlay()
+        if self.last_text:
+            self.show_text(self.last_text)
+
+    def toggle_edit(self):
+        if self.editor:
+            self.stop_edit()
+        else:
+            self.start_edit()
+
+    def start_edit(self):
+        if self.editor or not self.region:
+            return
+        box = self.current_box()
+        if not box:
+            return
+        x, y, w, h = box
+        if self.overlay:
+            self.overlay.withdraw()
+
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        edge_bg, body_bg = "#00c853", "#1e3a5f"
+        ed = tk.Toplevel(self.root)
+        ed.overrideredirect(True)
+        ed.attributes("-topmost", True)
+        try:
+            ed.attributes("-alpha", 0.78)
+        except Exception:
+            pass
+        ed.configure(bg=edge_bg)
+        ed.geometry(f"{w}x{h}+{x}+{y}")
+
+        inner = tk.Frame(ed, bg=body_bg)
+        inner.place(x=3, y=3, relwidth=1, relheight=1, width=-6, height=-6)
+        lbl = tk.Label(inner, bg=body_bg, fg="white", font=("Segoe UI", 11, "bold"),
+                       justify="center")
+        lbl.place(relx=0.5, rely=0.5, anchor="center")
+        self.editor = ed
+
+        def refresh_label(e=None):
+            ww, hh = ed.winfo_width(), ed.winfo_height()
+            lbl.config(
+                text=f"Tarjima shu yerda chiqadi\n"
+                     f"Tortib ko'chiring · chetlaridan o'lchamini o'zgartiring\n{ww} × {hh}",
+                wraplength=max(ww - 30, 40))
+
+        ed.bind("<Configure>", refresh_label)
+        refresh_label()
+
+        M = 12  # chet zonasi qalinligi (px)
+        cursors = {
+            "": "fleur", "tl": "size_nw_se", "br": "size_nw_se",
+            "tr": "size_ne_sw", "bl": "size_ne_sw",
+            "l": "size_we", "r": "size_we", "t": "size_ns", "b": "size_ns",
+        }
+        st = {"zone": "", "px": 0, "py": 0, "geo": (0, 0, 0, 0)}
+
+        def zone_at(ex, ey):
+            lx = ex - ed.winfo_rootx()
+            ly = ey - ed.winfo_rooty()
+            ww, hh = ed.winfo_width(), ed.winfo_height()
+            z = ""
+            if ly < M:
+                z += "t"
+            elif ly > hh - M:
+                z += "b"
+            if lx < M:
+                z += "l"
+            elif lx > ww - M:
+                z += "r"
+            return z
+
+        def set_cursor(c):
+            for wdg in (ed, inner, lbl):
+                try:
+                    wdg.config(cursor=c)
+                except tk.TclError:
+                    pass
+
+        def on_motion(e):
+            set_cursor(cursors.get(zone_at(e.x_root, e.y_root), "fleur"))
+
+        def on_press(e):
+            st["zone"] = zone_at(e.x_root, e.y_root)
+            st["px"], st["py"] = e.x_root, e.y_root
+            st["geo"] = (ed.winfo_rootx(), ed.winfo_rooty(), ed.winfo_width(), ed.winfo_height())
+
+        def on_drag(e):
+            x0, y0, w0, h0 = st["geo"]
+            dx, dy = e.x_root - st["px"], e.y_root - st["py"]
+            z = st["zone"]
+            if not z:  # ko'chirish
+                nx = max(0, min(x0 + dx, sw - w0))
+                ny = max(0, min(y0 + dy, sh - h0))
+                ed.geometry(f"{w0}x{h0}+{nx}+{ny}")
+                return
+            nx, ny, nw, nh = x0, y0, w0, h0
+            if "l" in z:
+                nx, nw = x0 + dx, w0 - dx
+            if "r" in z:
+                nw = w0 + dx
+            if "t" in z:
+                ny, nh = y0 + dy, h0 - dy
+            if "b" in z:
+                nh = h0 + dy
+            if nw < BOX_MIN_W:
+                if "l" in z:
+                    nx -= BOX_MIN_W - nw
+                nw = BOX_MIN_W
+            if nh < BOX_MIN_H:
+                if "t" in z:
+                    ny -= BOX_MIN_H - nh
+                nh = BOX_MIN_H
+            if nx < 0:
+                nw += nx
+                nx = 0
+            if ny < 0:
+                nh += ny
+                ny = 0
+            nw = max(BOX_MIN_W, min(nw, sw - nx))
+            nh = max(BOX_MIN_H, min(nh, sh - ny))
+            ed.geometry(f"{int(nw)}x{int(nh)}+{int(nx)}+{int(ny)}")
+
+        # Toplevel'ga bog'langan hodisalar ichki vidjetlardan ham keladi
+        ed.bind("<Motion>", on_motion)
+        ed.bind("<ButtonPress-1>", on_press)
+        ed.bind("<B1-Motion>", on_drag)
+
+        self.box_btn.config(text="✔ Joyni saqlash")
+
+    def stop_edit(self):
+        ed = self.editor
+        if not ed:
+            return
+        ed.update_idletasks()
+        self.box = [ed.winfo_rootx(), ed.winfo_rooty(), ed.winfo_width(), ed.winfo_height()]
+        ed.destroy()
+        self.editor = None
+        self.box_btn.config(text="Tarjima joyini sozlash")
+        if self.overlay:
+            self.place_overlay()
+            if self.last_text:
+                self.show_text(self.last_text)
+
     # ---------- Tarjima oynasi (overlay) ----------
     def ensure_overlay(self):
         if self.overlay is None:
@@ -492,15 +710,14 @@ class App:
             ov.overrideredirect(True)
             ov.attributes("-topmost", True)
             ov.attributes("-transparentcolor", KEY)
-            self.label = tk.Label(ov, text="", justify="center", padx=10, pady=4)
-            self.label.pack(fill="both", expand=True)
+            self.label = tk.Label(ov, text="", justify="center", anchor="center")
             self.overlay = ov
             self.overlay.withdraw()
             self.keep_on_top()
         self.apply_style()
 
     def keep_on_top(self):
-        if self.overlay and self.overlay.state() != "withdrawn":
+        if self.overlay and not self.editor and self.overlay.state() != "withdrawn":
             self.overlay.lift()
             self.overlay.attributes("-topmost", True)
         self.root.after(1000, self.keep_on_top)
@@ -509,38 +726,59 @@ class App:
         if not self.label:
             return
         try:
-            size = int(self.size_var.get())
+            int(self.size_var.get())
         except (tk.TclError, ValueError):
             return
         bg = KEY if self.transparent_var.get() else self.bg
-        self.label.config(fg=self.fg, bg=bg, font=("Segoe UI", size, "bold"))
+        self.label.config(fg=self.fg, bg=bg)
         self.overlay.config(bg=bg)
         self.place_overlay()
 
     def place_overlay(self):
-        if not self.region or not self.overlay:
+        """Overlay'ni shakl joyiga qo'yadi va matnni shakl ichiga sig'diradi."""
+        if not self.overlay or self.editor:
             return
-        l, t, r, b = self.region
-        w = max(r - l, 300)
-        self.label.config(wraplength=w - 24)
-        self.overlay.update_idletasks()
-        h = self.label.winfo_reqheight()
-        x = l - (w - (r - l)) // 2
-        y = t - h - 4
-        if y < 0:
-            y = b + 4
-        self.overlay.geometry(f"{w}x{h}+{max(x, 0)}+{y}")
+        box = self.current_box()
+        if not box:
+            return
+        x, y, w, h = box
+        self.overlay.geometry(f"{w}x{h}+{x}+{y}")
+        self.label.place(x=BOX_PAD, y=BOX_PAD,
+                         width=max(w - 2 * BOX_PAD, 10), height=max(h - 2 * BOX_PAD, 10))
+        self.fit_text(w, h)
+
+    def fit_text(self, w, h):
+        """Matn shakldan chiqib ketmasligi uchun shriftni kerak bo'lsa kichraytiradi."""
+        if not self.label.cget("text"):
+            return
+        try:
+            size = int(self.size_var.get())
+        except (tk.TclError, ValueError):
+            size = 22
+        avail_w = max(w - 2 * BOX_PAD, 20)
+        avail_h = h - 2 * BOX_PAD
+        self.label.config(wraplength=avail_w)
+        while True:
+            self.label.config(font=("Segoe UI", size, "bold"))
+            self.label.update_idletasks()
+            if self.label.winfo_reqheight() <= avail_h or size <= FONT_MIN:
+                break
+            size -= 1
 
     def show_text(self, text):
-        if not self.overlay:
+        self.last_text = text
+        if not self.overlay or self.editor:
             return
         if not text:
             self.overlay.withdraw()
             return
         self.label.config(text=text)
         self.place_overlay()
+        was_hidden = self.overlay.state() == "withdrawn"
         self.overlay.deiconify()
         self.overlay.lift()
+        if was_hidden:
+            exclude_from_capture(self.overlay)
 
     def poll(self):
         latest = None
@@ -581,6 +819,7 @@ class App:
             self.worker = None
 
     def on_close(self):
+        self.stop_edit()
         self.stop_worker()
         try:
             save_cfg({
@@ -589,6 +828,7 @@ class App:
                 "transparent": self.transparent_var.get(),
                 "size": int(self.size_var.get()),
                 "mode": self.mode_var.get(),
+                "box": self.box,
             })
         except Exception:
             pass
