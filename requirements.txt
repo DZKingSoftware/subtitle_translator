@@ -1,0 +1,6 @@
+mss
+pytesseract
+Pillow
+ctranslate2
+transformers
+huggingface_hub
