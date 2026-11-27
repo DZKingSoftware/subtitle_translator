@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="subtitle.jpg" alt="Subtitle Translator Logo" width="120" />
+  <img src="subtitle.png" alt="Subtitle Translator Logo" width="120" />
 </p>
 
 <h1 align="center">Subtitle Translator (Local AI)</h1>
