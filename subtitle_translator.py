@@ -3,25 +3,23 @@ Subtitr tarjimon (real vaqt, lokal AI)
 Ekranning belgilangan joyidagi subtitrni o'qiydi (OCR), lokal NLLB-200
 (CTranslate2) modeli orqali tarjima qiladi va tarjimani sozlanadigan
 to'rtburchak (ko'chiriladigan va o'lchami o'zgaradigan) ichida ko'rsatadi.
+
+Dastur ochilganda avval loader (logotip + yuklanish chizig'i) chiqadi,
+og'ir kutubxonalar va model yuklanib bo'lgach asosiy oyna ochiladi.
 """
 import sys
 import os
+import io
 import re
 import json
 import time
 import queue
+import base64
 import difflib
 import threading
 import ctypes
 import tkinter as tk
 from tkinter import ttk, colorchooser, messagebox
-
-import mss
-import pytesseract
-from PIL import Image, ImageStat, ImageChops, ImageOps
-import ctranslate2
-from transformers import AutoTokenizer
-from huggingface_hub import snapshot_download
 
 # Windows'da DPI (ekran masshtabi) muammosini oldini olish
 if sys.platform == "win32":
@@ -33,9 +31,21 @@ if sys.platform == "win32":
         except Exception:
             pass
 
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SubtitleTranslator.App")
+    except Exception:
+        pass
+
+# --- Og'ir kutubxonalar loader ichida (load_heavy) yuklanadi ---
+mss = None
+pytesseract = None
+Image = ImageStat = ImageChops = ImageOps = None
+ctranslate2 = None
+AutoTokenizer = None
+snapshot_download = None
+
 TESS_WIN = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-if os.path.exists(TESS_WIN):
-    pytesseract.pytesseract.tesseract_cmd = TESS_WIN
 
 # Til nomi: (NLLB kodi, Tesseract kodi)
 LANGS = {
@@ -56,6 +66,13 @@ BOX_MIN_W = 140      # tarjima shaklining minimal eni
 BOX_MIN_H = 44       # tarjima shaklining minimal bo'yi
 BOX_PAD = 8          # shakl ichidagi chekka
 FONT_MIN = 8         # matn sig'masa shrift shu o'lchamgacha kichrayadi
+
+# Loader ranglari
+SPLASH_BG = "#12161d"
+SPLASH_TRACK = "#262c38"
+SPLASH_ACCENT = "#00c853"
+SPLASH_TEXT = "#e8ecf1"
+SPLASH_MUTED = "#8b95a5"
 
 DEFAULTS = {
     "src": "English", "dst": "O'zbek",
@@ -141,24 +158,205 @@ def exclude_from_capture(win):
         pass
 
 
+def load_heavy(step):
+    """Og'ir kutubxonalarni bosqichma-bosqich yuklaydi (loader fonida)."""
+    global mss, pytesseract, Image, ImageStat, ImageChops, ImageOps
+    global ctranslate2, AutoTokenizer, snapshot_download
+
+    step("Kutubxonalar yuklanmoqda...", 0.00, 0.15)
+    import mss
+    import pytesseract
+    from PIL import Image, ImageStat, ImageChops, ImageOps
+    if os.path.exists(TESS_WIN):
+        pytesseract.pytesseract.tesseract_cmd = TESS_WIN
+
+    step("Tarjima dvigateli yuklanmoqda...", 0.15, 0.30)
+    import ctranslate2
+
+    step("Til kutubxonalari yuklanmoqda...", 0.30, 0.60)
+    from huggingface_hub import snapshot_download
+    from transformers import AutoTokenizer
+
+
+# ======================= LOADER (splash) =======================
+_LOGO_PIL = None
+
+
+def logo_pil():
+    """logo.png yoki icon.ico dan (eng katta kadr) PIL rasmini oladi."""
+    global _LOGO_PIL
+    if _LOGO_PIL is not None:
+        return _LOGO_PIL
+    try:
+        from PIL import Image as PILImage
+        for name in ("logo.png", "icon.ico"):
+            path = resource_path(name)
+            if os.path.exists(path):
+                _LOGO_PIL = PILImage.open(path).convert("RGBA")
+                return _LOGO_PIL
+    except Exception:
+        pass
+    return None
+
+
+def pil_to_photo(im, size):
+    """PIL rasmini kvadratga keltirib, tk.PhotoImage qiladi (ImageTk kerak emas)."""
+    from PIL import Image as PILImage
+    side = max(im.size)
+    canvas = PILImage.new("RGBA", (side, side), (0, 0, 0, 0))
+    canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+    canvas = canvas.resize((size, size), PILImage.LANCZOS)
+    buf = io.BytesIO()
+    canvas.save(buf, "PNG")
+    return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+
+
+def load_logo(size=120):
+    im = logo_pil()
+    if im is None:
+        return None
+    try:
+        return pil_to_photo(im, size)
+    except Exception:
+        return None
+
+
+def apply_window_icon(root):
+    """Oyna sarlavhasi, vazifalar paneli (taskbar) va Alt+Tab uchun logotipni o'rnatadi."""
+    ico = resource_path("icon.ico")
+    if os.path.exists(ico):
+        try:
+            root.iconbitmap(default=ico)
+        except Exception:
+            pass
+    im = logo_pil()
+    if im is not None:
+        try:
+            photos = [pil_to_photo(im, sz) for sz in (128, 48, 32, 16)]
+            root._icon_refs = photos          # rasmlar o'chib ketmasligi uchun
+            root.iconphoto(True, *photos)     # True - keyingi barcha oynalarga ham
+        except Exception:
+            pass
+
+
+class Splash:
+    """Logotip + pastida yuklanish chizig'i. Chiziq to'lgach on_done() chaqiriladi."""
+    W, H = 460, 300
+    BAR_H = 6
+
+    def __init__(self, root, on_done):
+        self.root = root
+        self.on_done = on_done
+        self.floor, self.ceil = 0.0, 0.10
+        self.text = "Ishga tushirilmoqda..."
+        self.shown = 0.0
+        self.finish_requested = False
+        self.error = None
+        self._closing = False
+        self._last_text = None
+
+        win = tk.Toplevel(root)
+        self.win = win
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        win.geometry(f"{self.W}x{self.H}+{(sw - self.W) // 2}+{(sh - self.H) // 2}")
+        win.configure(bg=SPLASH_BG)
+
+        self.logo_img = load_logo(120)
+        if self.logo_img is not None:
+            tk.Label(win, image=self.logo_img, bg=SPLASH_BG, bd=0).place(relx=0.5, y=26, anchor="n")
+        tk.Label(win, text="Subtitle Translator", bg=SPLASH_BG, fg=SPLASH_TEXT,
+                 font=("Segoe UI", 16, "bold")).place(relx=0.5, y=162, anchor="n")
+        self.status_lbl = tk.Label(win, text=self.text, bg=SPLASH_BG, fg=SPLASH_MUTED,
+                                   font=("Segoe UI", 10))
+        self.status_lbl.place(relx=0.5, y=206, anchor="n")
+        self.pct_lbl = tk.Label(win, text="0%", bg=SPLASH_BG, fg=SPLASH_MUTED,
+                                font=("Segoe UI", 9))
+        self.pct_lbl.place(relx=0.5, y=232, anchor="n")
+
+        self.bar = tk.Canvas(win, width=self.W, height=self.BAR_H, bg=SPLASH_TRACK,
+                             highlightthickness=0, bd=0)
+        self.bar.place(x=0, y=self.H - self.BAR_H)
+        self.fill = self.bar.create_rectangle(0, 0, 0, self.BAR_H, fill=SPLASH_ACCENT, width=0)
+
+        win.update()          # loader darhol ko'rinishi uchun
+        self._tick()
+
+    # --- yuklovchi oqimdan chaqiriladi (faqat oddiy atributlarni o'zgartiradi) ---
+    def set_step(self, text, start, end):
+        self.text = text
+        self.ceil = end
+        self.floor = start
+
+    def finish(self):
+        self.text = "Tayyor!"
+        self.finish_requested = True
+
+    def fail(self, err):
+        self.error = err
+
+    # --- asosiy oqimda ---
+    def _tick(self):
+        if self.error is not None:
+            err = self.error
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+            messagebox.showerror("Dasturni yuklashda xato", str(err))
+            self.root.destroy()
+            return
+
+        goal = 1.0 if self.finish_requested else self.floor
+        if self.shown < goal:
+            self.shown = min(goal, self.shown + max((goal - self.shown) * 0.18, 0.0025))
+        elif not self.finish_requested and self.shown < self.ceil:
+            # bosqich uzoq davom etsa ham chiziq "qotib qolmasligi" uchun sekin siljiydi
+            self.shown += (self.ceil - self.shown) * 0.006
+
+        self.bar.coords(self.fill, 0, 0, int(self.W * self.shown), self.BAR_H)
+        self.pct_lbl.config(text=f"{int(self.shown * 100)}%")
+        if self.text != self._last_text:
+            self._last_text = self.text
+            self.status_lbl.config(text=self.text)
+
+        if self.finish_requested and self.shown >= 0.999 and not self._closing:
+            self._closing = True
+            self.root.after(250, self._close)
+        if not self._closing:
+            self.root.after(25, self._tick)
+
+    def _close(self):
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        self.on_done()
+
+
+# ======================= TARJIMON =======================
 class LocalNLLBTranslator:
     """Lokal NLLB-200 modelini CTranslate2 orqali yuklaydi va tarjima qiladi."""
 
-    def __init__(self, status_cb=None):
-        self.status_cb = status_cb
+    def __init__(self, step_cb=None):
+        self.step = step_cb or (lambda *a: None)
         self._lock = threading.Lock()
         self.translator = None
         self.tokenizer = None
         self._load()
 
-    def _notify(self, msg):
-        print(msg)
-        if self.status_cb:
-            self.status_cb(msg)
-
     def _load(self):
-        self._notify("Lokal NLLB modeli yuklanmoqda...")
-        model_dir = snapshot_download(repo_id=MODEL_REPO)
+        # 1) Avval faqat lokal keshdan qidiramiz (internetga murojaat qilmaydi - tez)
+        self.step("Tarjima modeli yuklanmoqda...", 0.60, 0.85)
+        try:
+            model_dir = snapshot_download(repo_id=MODEL_REPO, local_files_only=True)
+        except Exception:
+            # 2) Kesh yo'q bo'lsa (birinchi ishga tushirish) - internetdan yuklab olamiz
+            self.step("Model yuklab olinmoqda (birinchi marta, internet kerak)...", 0.60, 0.85)
+            model_dir = snapshot_download(repo_id=MODEL_REPO)
+
+        self.step("Tarjimon ishga tushirilmoqda...", 0.85, 0.93)
         device = "cuda" if "cuda" in ctranslate2.get_supported_compute_types("cuda") else "cpu"
         compute_type = "int8_float16" if device == "cuda" else "int8"
         try:
@@ -166,8 +364,12 @@ class LocalNLLBTranslator:
         except Exception:
             self.translator = ctranslate2.Translator(model_dir, device="cpu", compute_type="int8")
 
-        self.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_REPO)
-        self._notify("Lokal tarjimon tayyor!")
+        self.step("Tokenizer yuklanmoqda...", 0.93, 0.99)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_REPO, local_files_only=True)
+        except Exception:
+            self.step("Tokenizer yuklab olinmoqda (birinchi marta)...", 0.93, 0.99)
+            self.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_REPO)
 
     def translate(self, text: str, src_lang: str, dst_lang: str) -> str:
         if not text.strip() or src_lang == dst_lang:
@@ -192,7 +394,7 @@ class LocalNLLBTranslator:
 class Worker(threading.Thread):
     """Ekranni o'qiydi -> OCR -> tozalash -> lokal tarjima -> navbatga qo'yadi."""
 
-    def __init__(self, app, local_model: LocalNLLBTranslator):
+    def __init__(self, app, local_model):
         super().__init__(daemon=True)
         self.app = app
         self.local_model = local_model
@@ -287,12 +489,13 @@ class Worker(threading.Thread):
                     print("Xato:", e)
 
 
+# ======================= ASOSIY ILOVA =======================
 class App:
-    def __init__(self):
+    def __init__(self, root, local_model):
         self.cfg = load_cfg()
         self.q = queue.Queue()
         self.worker = None
-        self.local_model = None
+        self.local_model = local_model
         self.region = None
         self.src = self.cfg["src"]
         self.dst = self.cfg["dst"]
@@ -309,14 +512,8 @@ class App:
         self.editor = None
         self.last_text = ""
 
-        self.root = tk.Tk()
+        self.root = root
         self.root.title("Subtitr tarjimon (Lokal)")
-        ico_path = resource_path("icon.ico")
-        if os.path.exists(ico_path):
-            try:
-                self.root.iconbitmap(ico_path)
-            except Exception:
-                pass
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -334,17 +531,7 @@ class App:
         self.build_settings()
         self.show_frame(self.setup_frame)
         self.root.after(80, self.poll)
-
-        threading.Thread(target=self._init_model, daemon=True).start()
-
-    def _init_model(self):
-        try:
-            self.local_model = LocalNLLBTranslator(
-                status_cb=lambda m: self.root.after(0, lambda msg=m: self.status_lbl.config(text=msg))
-            )
-        except Exception as e:
-            print("Modelni yuklashda xato:", e)
-            self.root.after(0, lambda err=str(e): self.status_lbl.config(text=f"Model xatosi: {err[:60]}"))
+        self.root.deiconify()
 
     # ---------- Oynalar ----------
     def show_frame(self, frame):
@@ -373,9 +560,6 @@ class App:
 
         ttk.Button(f, text="Next", command=self.on_next).grid(
             row=3, column=0, columnspan=3, pady=(16, 4), ipadx=30)
-
-        self.status_lbl = ttk.Label(f, text="Model tayyorlanmoqda...", font=("Segoe UI", 9))
-        self.status_lbl.grid(row=4, column=0, columnspan=3, pady=(4, 0))
 
     def build_settings(self):
         f = ttk.Frame(self.root)
@@ -425,9 +609,6 @@ class App:
         s, d = self.src_cb.get(), self.dst_cb.get()
         if s == d:
             messagebox.showwarning("Diqqat", "Ikki xil til tanlang.")
-            return
-        if self.local_model is None:
-            messagebox.showinfo("Kuting", "Lokal tarjima modeli hali yuklanmoqda. Biroz kutib yana bosing.")
             return
         try:
             have = pytesseract.get_languages(config="")
@@ -527,7 +708,6 @@ class App:
     # ---------- Tarjima shakli (box) ----------
     def default_box(self):
         """Standart joy: subtitr hududining tepasi (joy bo'lmasa - pastida)."""
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         l, t, r, b = self.region
         w = max(r - l, 300)
         try:
@@ -834,9 +1014,33 @@ class App:
             pass
         self.root.destroy()
 
-    def run(self):
-        self.root.mainloop()
+
+# ======================= ISHGA TUSHIRISH =======================
+def main():
+    root = tk.Tk()
+    apply_window_icon(root)  # taskbar va oyna sarlavhasidagi logotip
+    root.withdraw()          # asosiy oyna yuklash tugaguncha yashirin
+    state = {"model": None, "app": None}
+
+    def on_done():
+        if state["model"] is None:
+            root.destroy()
+            return
+        state["app"] = App(root, state["model"])
+
+    splash = Splash(root, on_done)
+
+    def work():
+        try:
+            load_heavy(splash.set_step)
+            state["model"] = LocalNLLBTranslator(step_cb=splash.set_step)
+            splash.finish()
+        except Exception as e:
+            splash.fail(e)
+
+    threading.Thread(target=work, daemon=True).start()
+    root.mainloop()
 
 
 if __name__ == "__main__":
-    App().run()
+    main()
